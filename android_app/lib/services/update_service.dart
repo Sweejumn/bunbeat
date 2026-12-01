@@ -63,7 +63,7 @@ class UpdateService {
       final currentFull = current.buildNumber.isNotEmpty
           ? '$mainVersion+${current.buildNumber}'
           : mainVersion;
-      final dio = Dio();
+      final dio = _createClient();
       final resp = await dio.get<Map<String, dynamic>>(
         _api,
         options: Options(
@@ -79,7 +79,7 @@ class UpdateService {
 
       final tag = data['tag_name'] as String? ?? '';
       final latest = _cleanVersion(tag);
-      if (latest.isEmpty) return const UpdateCheck(status: UpdateStatus.failed);
+      if (!_validVersion(latest)) return const UpdateCheck(status: UpdateStatus.failed);
 
       // 找 APK 资产
       final assets = data['assets'] as List? ?? const [];
@@ -87,8 +87,11 @@ class UpdateService {
       for (final a in assets) {
         final name = (a['name'] as String?) ?? '';
         if (name.toLowerCase().endsWith('.apk')) {
-          apkUrl = a['browser_download_url'] as String?;
-          break;
+          final candidate = a['browser_download_url'] as String?;
+          if (candidate != null && _trustedApkUrl(candidate)) {
+            apkUrl = candidate;
+            break;
+          }
         }
       }
       if (apkUrl == null) return const UpdateCheck(status: UpdateStatus.failed);
@@ -121,7 +124,7 @@ class UpdateService {
   /// 网络失败或尚无发布时返回 null。
   Future<LatestRelease?> fetchLatestRelease() async {
     try {
-      final dio = Dio();
+      final dio = _createClient();
       final resp = await dio.get<Map<String, dynamic>>(
         _api,
         options: Options(
@@ -137,7 +140,7 @@ class UpdateService {
 
       final tag = data['tag_name'] as String? ?? '';
       final latest = _cleanVersion(tag);
-      if (latest.isEmpty) return null;
+      if (!_validVersion(latest)) return null;
 
       DateTime? published;
       final pubStr = data['published_at'] as String?;
@@ -151,8 +154,11 @@ class UpdateService {
       for (final a in assets) {
         final name = (a['name'] as String?) ?? '';
         if (name.toLowerCase().endsWith('.apk')) {
-          apkUrl = a['browser_download_url'] as String?;
-          break;
+          final candidate = a['browser_download_url'] as String?;
+          if (candidate != null && _trustedApkUrl(candidate)) {
+            apkUrl = candidate;
+            break;
+          }
         }
       }
 
@@ -174,9 +180,12 @@ class UpdateService {
     UpdateInfo info,
     void Function(int received, int total) onProgress,
   ) async {
+    if (!_trustedApkUrl(info.apkUrl)) {
+      throw ArgumentError('Invalid update download URL');
+    }
     final dir = await getTemporaryDirectory();
     final out = File('${dir.path}/run_bpm_update.apk');
-    final dio = Dio();
+    final dio = _createClient();
     await dio.download(
       info.apkUrl,
       out.path,
@@ -194,6 +203,78 @@ class UpdateService {
       {'path': path},
     );
     return ok ?? false;
+  }
+
+  Dio _createClient() => Dio(BaseOptions(
+        connectTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 60),
+      ));
+
+  bool _validVersion(String version) =>
+      RegExp(r'^\d+\.\d+\.\d+\+\d+ 前导的 v/V，得到形如 `0.1.0+29` 的版本串。
+  String _cleanVersion(String tag) {
+    var v = tag.trim();
+    if (v.startsWith('v') || v.startsWith('V')) v = v.substring(1);
+    return v;
+  }
+
+  /// 版本串比较：优先比 build 号（`+N`），否则按 semver 数字比较。
+  /// 返回 true 表示 [latest] 比 [current] 新。
+  bool _isNewer(String latest, String current) {
+    final latestBuild = _buildNumber(latest);
+    final currentBuild = _buildNumber(current);
+    if (latestBuild != null && currentBuild != null) {
+      return latestBuild > currentBuild;
+    }
+    final lParts = _numParts(latest);
+    final cParts = _numParts(current);
+    final len = lParts.length > cParts.length ? lParts.length : cParts.length;
+    for (var i = 0; i < len; i++) {
+      final l = i < lParts.length ? lParts[i] : 0;
+      final c = i < cParts.length ? cParts[i] : 0;
+      if (l != c) return l > c;
+    }
+    return false;
+  }
+
+  int? _buildNumber(String v) {
+    final idx = v.indexOf('+');
+    if (idx < 0) return null;
+    return int.tryParse(v.substring(idx + 1).trim());
+  }
+
+  List<int> _numParts(String v) {
+    // 取 `+` 之前的主版本部分，再按 `.` 拆数字
+    final dotIdx = v.indexOf('+');
+    final core = dotIdx >= 0 ? v.substring(0, dotIdx) : v;
+    final parts = <int>[];
+    for (final seg in core.split('.')) {
+      final n = int.tryParse(seg.trim());
+      if (n == null) return parts;
+      parts.add(n);
+    }
+    return parts;
+  }
+}
+).hasMatch(version);
+
+  bool _trustedApkUrl(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host != 'github.com' ||
+        uri.userInfo.isNotEmpty ||
+        uri.port != 443) {
+      return false;
+    }
+    final segments = uri.pathSegments;
+    return segments.length == 6 &&
+        segments[0] == 'Sweejumn' &&
+        segments[1] == 'bunbeat' &&
+        segments[2] == 'releases' &&
+        segments[3] == 'download' &&
+        _validVersion(_cleanVersion(segments[4])) &&
+        segments[5].toLowerCase().endsWith('.apk');
   }
 
   /// 去掉 tag 前导的 v/V，得到形如 `0.1.0+29` 的版本串。
